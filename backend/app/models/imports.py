@@ -10,6 +10,7 @@ from enum import Enum, StrEnum
 from uuid import UUID, uuid4
 
 from beanie import PydanticObjectId
+from bson.decimal128 import Decimal128
 from pymongo import ASCENDING, DESCENDING, IndexModel
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -218,6 +219,7 @@ class AllocationDraftRevision(MongoDocument):
         ]
 
 
+
 class AllocationDraftRow(MongoDocument):
     import_id: PydanticObjectId
     draft_revision_id: PydanticObjectId
@@ -266,6 +268,20 @@ class AllocationDraftRow(MongoDocument):
 
     entity_mappings: tuple[AllocationEntityMapping, ...] = ()
     validation_issues: tuple[AllocationValidationIssue, ...] = ()
+
+    @field_validator(
+        "course_credit_hours",
+        "component_credit_hours",
+        mode="before",
+    )
+    @classmethod
+    def convert_decimal128(cls, value: object) -> object:
+        if isinstance(value, Decimal128):
+            return value.to_decimal()
+        return value
+
+   
+
 
     @model_validator(mode="after")
     def validate_fixed_time(self) -> "AllocationDraftRow":

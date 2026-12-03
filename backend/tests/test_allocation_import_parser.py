@@ -275,3 +275,60 @@ def test_storage_enforces_size_and_cleans_temporary_file(tmp_path):
         assert list(tmp_path.iterdir()) == []
 
     asyncio.run(run())
+
+
+def test_parser_handles_repeated_headers_context_and_credit_without_header(tmp_path):
+    path = tmp_path / "multi_table_allocations.xlsx"
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "CS Allocation"
+    sheet.append(["Course Allocation BS Computer Science"])
+    sheet.append(["Semester 1 Session Fall 2026"])
+    sheet.append(["No", "Course Code", "Course Name", "Cred Hr", "Teacher Name"])
+    sheet.append([1, "CS101", "Programming", "4(3-1)", "Dr A"])
+    sheet.append(["Semester 3 Fall 2026"])
+    sheet.append(["No", "Course Code", "Course Name", None, "Teacher Name"])
+    sheet.append([1, "CS301", "Data Structures", "3(3-0)", "Dr B"])
+    workbook.save(path)
+
+    result = _parse(AllocationWorkbookParser(), path, ImportFormat.XLSX)
+
+    assert len(result.rows) == 3
+    first = next(row for row in result.rows if row.source_row == 4)
+    second = next(row for row in result.rows if row.source_row == 7)
+    assert first.normalized_values["program_label"] == "BS Computer Science"
+    assert first.normalized_values["semester_number"] == 1
+    assert first.normalized_values["course_credit_hours"] == 4
+    assert second.normalized_values["semester_number"] == 3
+    assert second.normalized_values["course_credit_hours"] == 3
+
+
+def test_credit_parser_accepts_hyphen_notation_and_non_credit():
+    parser = AllocationWorkbookParser()
+    issues = []
+    assert parser._parse_credit("4(3-1)", issues) == (4, 3, 1)
+    assert parser._parse_credit("N-C", issues) == (0, None, None)
+    assert issues == []
+
+
+def test_parser_excludes_explicitly_mismatched_historical_sheet(tmp_path):
+    path = tmp_path / "fall_2026_with_old_sheet.xlsx"
+    workbook = Workbook()
+    current = workbook.active
+    current.title = "Current"
+    current.append(["Course Offering and Allocation for Fall 2026"])
+    current.append(["Course Code", "Course Name", "Cred Hr"])
+    current.append(["CS101", "Programming", "3(3-0)"])
+
+    historical = workbook.create_sheet("Old Allied List")
+    historical.append(["Spring Semester 2023"])
+    historical.append(["Course Code", "Course Name", "Cred Hr"])
+    historical.append(["CS201", "Old Course", "3(3-0)"])
+    workbook.save(path)
+
+    result = _parse(AllocationWorkbookParser(), path, ImportFormat.XLSX)
+
+    assert result.sheet_count == 1
+    assert len(result.rows) == 1
+    assert result.rows[0].normalized_values["course_code"] == "CS101"
+    assert any("Spring 2023" in warning for warning in result.parser_warnings)

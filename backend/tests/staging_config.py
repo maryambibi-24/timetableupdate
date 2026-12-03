@@ -363,6 +363,7 @@ def _validate_mongodb_uri(
     return parsed_uri.scheme, hosts, ports
 
 
+
 def _resolve_mongodb_endpoints(
     scheme: str,
     hostnames: tuple[str, ...],
@@ -394,32 +395,41 @@ def _resolve_mongodb_endpoints(
             raise StagingTestConfigurationError(
                 f"{STAGING_URI_ENV} endpoint DNS resolution failed."
             ) from None
+
         if not srv_records:
             raise StagingTestConfigurationError(
                 f"{STAGING_URI_ENV} endpoint DNS resolution failed."
             )
+
         try:
             target_ports: dict[str, set[int]] = {}
             for record in srv_records:
                 target = _normalize_hostname(str(record.target))
                 port = int(record.port)
+
                 if not target or not 0 < port <= 65535:
                     raise ValueError
+
                 target_ports.setdefault(target, set()).add(port)
+
         except (UnicodeError, ValueError, TypeError):
             raise StagingTestConfigurationError(
                 f"{STAGING_URI_ENV} endpoint DNS resolution failed."
             ) from None
+
         targets = set(target_ports)
+
     else:
         targets = set(hostnames)
         target_ports = {}
+
         for hostname, port in zip(hostnames, seed_ports):
             target_ports.setdefault(hostname, set()).add(port)
 
     resolved_addresses: dict[
         str, set[ipaddress.IPv4Address | ipaddress.IPv6Address]
     ] = {}
+
     for target in targets:
         try:
             resolved_addresses[target] = {ipaddress.ip_address(target)}
@@ -427,7 +437,10 @@ def _resolve_mongodb_endpoints(
         except ValueError:
             pass
 
-        target_addresses: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
+        target_addresses: set[
+            ipaddress.IPv4Address | ipaddress.IPv6Address
+        ] = set()
+
         for record_type in ("A", "AAAA"):
             try:
                 answers = resolver.resolve(
@@ -435,23 +448,46 @@ def _resolve_mongodb_endpoints(
                     record_type,
                     lifetime=resolver.lifetime,
                 )
+
             except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
                 continue
+
+            except dns.resolver.LifetimeTimeout:
+                # IPv6 lookup may time out on networks with unreliable
+                # IPv6 DNS. Accept this only if IPv4 already resolved.
+                if (
+                    record_type == "AAAA"
+                    and any(
+                        isinstance(address, ipaddress.IPv4Address)
+                        for address in target_addresses
+                    )
+                ):
+                    continue
+
+                raise StagingTestConfigurationError(
+                    f"{STAGING_URI_ENV} endpoint DNS resolution failed."
+                ) from None
+
             except Exception:
                 raise StagingTestConfigurationError(
                     f"{STAGING_URI_ENV} endpoint DNS resolution failed."
                 ) from None
+
             for answer in answers:
                 try:
-                    target_addresses.add(ipaddress.ip_address(answer.to_text()))
+                    target_addresses.add(
+                        ipaddress.ip_address(answer.to_text())
+                    )
                 except ValueError:
                     raise StagingTestConfigurationError(
                         f"{STAGING_URI_ENV} endpoint DNS resolution failed."
                     ) from None
+
         if not target_addresses:
             raise StagingTestConfigurationError(
                 f"{STAGING_URI_ENV} endpoint DNS resolution failed."
             )
+
         resolved_addresses[target] = target_addresses
 
     return resolved_addresses, target_ports

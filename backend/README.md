@@ -320,6 +320,44 @@ unsuitable for production or public access until authentication and
 authorization are implemented. Do not treat CORS or selected scope identifiers
 as access control.
 
+## Clash detection and resolution
+
+The clash APIs provide read-only cross-timetable detection and persisted resolution
+proposals:
+
+- `POST /api/v1/clash-detection/sessions` detects clashes across selected
+  timetable versions.
+- `GET /api/v1/clash-detection/sessions/{session_id}` retrieves the participants
+  and structured clash report.
+- `POST /api/v1/clash-resolution/sessions/{session_id}/suggestions` generates
+  policy-valid move suggestions for a selected timetable.
+- `GET /api/v1/clash-resolution/sessions/{session_id}/options?timetable_id=...`
+  lists persisted suggestions.
+- `POST /api/v1/clash-resolution/sessions/{session_id}/options/{option_id}/select?timetable_id=...`
+  selects one suggestion.
+- `POST /api/v1/clash-resolution/sessions/{session_id}/apply?timetable_id=...`
+  applies the selected suggestion as a new immutable clash-resolved timetable
+  version after re-running clash detection.
+
+## Timetable version history
+
+The `/api/v1/timetables/{timetable_id}/versions` APIs expose immutable timetable
+history:
+
+- `GET /api/v1/timetables/{timetable_id}/versions` lists versions.
+- `GET /api/v1/timetables/{timetable_id}/versions/{version_id}` retrieves a
+  verified version and its entries.
+- `GET /api/v1/timetables/{timetable_id}/versions/{from_version_id}/compare/{to_version_id}`
+  identifies added, removed, and modified meetings.
+- `GET /api/v1/timetables/{timetable_id}/versions/{version_id}/provenance`
+  retrieves version provenance and related audit events.
+- `POST /api/v1/timetables/{timetable_id}/versions/{source_version_id}/restore`
+  creates a new immutable restored version while preserving earlier versions.
+
+Restoration verifies the source entry count and content hash, rejects sources
+with detected timetable clashes, copies the source policy snapshots, creates a
+restoration audit event, and updates the timetable pointer transactionally.
+
 ## Tests
 
 Run the offline backend suite from `backend`. The marker excludes Atlas tests;

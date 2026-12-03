@@ -1,5 +1,6 @@
 
 from types import SimpleNamespace
+from datetime import datetime
 from uuid import uuid4
 
 import pytest
@@ -7,9 +8,13 @@ from beanie import PydanticObjectId
 
 from app.models.base import Weekday
 from app.models.resolution import (
+    ConflictStatus,
+    ConflictType,
+    InclusionType,
     ResolutionConflict,
     ResolutionConflictEntry,
     ResolutionSession,
+    ResolutionSessionStatus,
     ResolutionSessionTimetable,
 )
 from app.models.timetable import (
@@ -165,3 +170,103 @@ async def test_session_saves_cross_timetable_conflicts(monkeypatch):
     assert len(saved_conflict_entries) == 2
 
     assert saved_conflicts[0].resource_type == "faculty"
+
+
+@pytest.mark.anyio
+async def test_get_report_returns_session_participants_and_links(monkeypatch):
+    session_id = PydanticObjectId()
+    timetable_id = PydanticObjectId()
+    version_id = PydanticObjectId()
+    conflict_id = PydanticObjectId()
+    entry_id = PydanticObjectId()
+
+    session = ResolutionSession.model_construct(
+        id=session_id,
+        name="Report",
+        status=ResolutionSessionStatus.OPEN,
+        created_at=datetime.now(),
+    )
+    participant = ResolutionSessionTimetable.model_construct(
+        session_id=session_id,
+        timetable_id=timetable_id,
+        baseline_version_id=version_id,
+        academic_term_id=PydanticObjectId(),
+        inclusion_type=InclusionType.EXPLICIT,
+        modifiable=False,
+    )
+    conflict = ResolutionConflict.model_construct(
+        id=conflict_id,
+        session_id=session_id,
+        conflict_key="faculty:test",
+        conflict_type=ConflictType.FACULTY,
+        resource_type="faculty",
+        resource_id=PydanticObjectId(),
+        status=ConflictStatus.OPEN,
+        day_of_week=Weekday.MONDAY,
+        start_minute=540,
+        end_minute=600,
+        severity="error",
+        description="Faculty overlap",
+    )
+    link = ResolutionConflictEntry.model_construct(
+        conflict_id=conflict_id,
+        session_id=session_id,
+        timetable_id=timetable_id,
+        version_id=version_id,
+        entry_id=entry_id,
+    )
+
+    class Cursor:
+        def __init__(self, items):
+            self.items = items
+
+        async def to_list(self, length=None):
+            return self.items
+
+    async def fake_get(cls, _id):
+        return session if _id == session_id else None
+
+    monkeypatch.setattr(ResolutionSession, "get", classmethod(fake_get))
+    monkeypatch.setattr(
+        ResolutionSessionTimetable,
+        "find",
+        lambda *_args: Cursor([participant]),
+    )
+    monkeypatch.setattr(
+        ResolutionConflict,
+        "find",
+        lambda *_args: Cursor([conflict]),
+    )
+    monkeypatch.setattr(
+        ResolutionConflictEntry,
+        "find",
+        lambda *_args: Cursor([link]),
+    )
+    for document_model, items in (
+        (ResolutionSessionTimetable, [participant]),
+        (ResolutionConflict, [conflict]),
+        (ResolutionConflictEntry, [link]),
+    ):
+        collection = SimpleNamespace(
+            find=lambda _query, _items=items: Cursor(
+                [
+                    item.model_dump(by_alias=True)
+                    for item in _items
+                ]
+            )
+        )
+        monkeypatch.setattr(
+            document_model,
+            "get_pymongo_collection",
+            classmethod(lambda cls, _collection=collection: _collection),
+        )
+
+    service = ClashDetectionSessionService(SimpleNamespace(client=FakeClient()))
+    result_session, participants, conflicts, entries = await service.get_report(
+        session_id
+    )
+
+    assert result_session is session
+    assert participants == [participant]
+    assert conflicts == [conflict]
+    assert entries[conflict_id] == [link]

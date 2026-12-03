@@ -26,7 +26,7 @@ from app.models.imports import (
 
 logger = logging.getLogger(__name__)
 
-PARSER_VERSION = "1.0"
+PARSER_VERSION = "1.1"
 _MAX_ROWS_PER_SHEET = 20_000
 _MAX_ROWS_PER_WORKBOOK = 20_000
 _MAX_COLUMNS_PER_SHEET = 256
@@ -39,10 +39,10 @@ _HEADER_ALIASES = {
     "program": ("program", "degree", "programme", "degree program"),
     "semester": ("semester", "sem", "term semester"),
     "section": ("section", "sec", "class section"),
-    "course_name": ("course name", "course title", "subject name", "subject"),
+    "course_name": ("course name", "course title", "subject name", "subject", "course"),
     "course_code": ("course code", "subject code", "course id", "code"),
     "teacher": ("teacher", "instructor", "faculty", "assigned teacher"),
-    "credit": ("credit hours", "credits", "credit hour", "cr hours", "credit"),
+    "credit": ("credit hours", "credits", "credit hour", "cred hr", "cred hrs", "cr hours", "credit"),
     "class_type": ("class type", "type", "component type"),
     "room": ("room", "location", "venue", "classroom"),
     "weekday": ("day", "weekday", "day of week"),
@@ -57,8 +57,8 @@ _HEADER_ALIASES = {
     "enrollment": ("enrollment", "students", "student count", "class size"),
 }
 _CREDIT_SPLIT_PATTERN = re.compile(
-    r"^\s*(\d+(?:\.\d+)?)\s*\(\s*(\d+(?:\.\d+)?)\s*\+\s*"
-    r"(\d+(?:\.\d+)?)\s*\)\s*$"
+    r"^\s*(\d+(?:\.\d+)?)\s*\(\s*(\d+(?:\.\d+)?)\s*[+-]\s*"
+    r"(\d+(?:\.\d+)?)\s*\)"
 )
 _PLAIN_CREDIT_PATTERN = re.compile(r"^\s*\d+(?:\.\d+)?\s*$")
 _SEMESTER_PATTERN = re.compile(r"(?<!\d)(\d+)(?!\d)")
@@ -149,13 +149,49 @@ class AllocationWorkbookParser:
         rows: list[ParsedAllocationRow] = []
         warnings: list[str] = []
         total_cells = 0
-        for sheet_name, values in sheets:
+        workbook_term = self._detect_academic_period(sheets[0][1][:3]) if sheets else None
+        processed_sheet_count = 0
+        for sheet_index, (sheet_name, values) in enumerate(sheets):
             total_cells += sum(len(row) for row in values)
             if total_cells > _MAX_CELLS_PER_WORKBOOK:
                 raise AllocationImportServiceError(
                     422,
                     "The workbook contains too many cells to safely process.",
                 )
+            sheet_term = self._detect_academic_period(values[:6])
+            if workbook_term and sheet_term and sheet_term != workbook_term:
+                warnings.append(
+                    f"Sheet '{sheet_name}' was excluded because its explicit {sheet_term} label differs from the workbook's primary {workbook_term} label."
+                )
+                continue
+                                              # Ignore catalogue-only secondary worksheets.
+            if source_format == ImportFormat.XLSX and sheet_index > 0:
+                header = self._find_header(values)
+
+                if header is not None:
+                    detected_fields = set(header[2].values())
+
+                    allocation_fields = {
+                        "teacher",
+                        "section",
+                        "room",
+                        "weekday",
+                        "start_time",
+                        "end_time",
+                        "duration",
+                        "weekly_meetings",
+                        "enrollment",
+                    }
+
+                    if not detected_fields.intersection(allocation_fields):
+                        warnings.append(
+                            f"Sheet '{sheet_name}' was excluded because it "
+                            "contains course catalogue fields but no "
+                            "allocation-specific columns."
+                        )
+                        continue
+
+            processed_sheet_count += 1
             sheet_rows, sheet_warnings = self._parse_sheet(
                 sheet_name,
                 values,
@@ -181,9 +217,24 @@ class AllocationWorkbookParser:
             warnings.append("Additional sheet-level parser warnings were omitted.")
         return AllocationParseResult(
             rows=tuple(rows),
-            sheet_count=len(sheets),
+            sheet_count=processed_sheet_count,
             parser_warnings=tuple(warnings[:50]),
         )
+
+    @staticmethod
+    def _detect_academic_period(values: list[list[object]]) -> str | None:
+        text = " ".join(
+            str(value)
+            for row in values
+            for value in row
+            if value is not None
+        )
+        match = re.search(
+            r"\b(Fall|Spring|Summer)\s+(?:Semester\s+)?(20\d{2})\b",
+            text,
+            re.IGNORECASE,
+        )
+        return f"{match.group(1).title()} {match.group(2)}" if match else None
 
     @staticmethod
     def _read_csv(path: Path) -> list[list[object]]:
@@ -252,6 +303,8 @@ class AllocationWorkbookParser:
                     for row in sheet.iter_rows()
                 ]
                 for merged_range in sheet.merged_cells.ranges:
+                    if merged_range.max_row > merged_range.min_row:
+                        continue
                     first = sheet.cell(
                         merged_range.min_row, merged_range.min_col
                     ).value
@@ -332,89 +385,147 @@ class AllocationWorkbookParser:
         department_id: PydanticObjectId,
         academic_term_id: PydanticObjectId,
     ) -> tuple[list[ParsedAllocationRow], list[str]]:
-        header = self._find_header(values)
         warnings: list[str] = []
         rows: list[ParsedAllocationRow] = []
-        if header is None:
-            warnings.append(
-                f"Sheet '{sheet_name}' has no recognizable header; rows are preserved as raw preview data."
-            )
-            for row_number, raw_row in enumerate(values, start=1):
-                if not any(self._has_value(value) for value in raw_row):
-                    continue
-                raw_values = self._raw_mapping(
-                    [f"column_{index + 1}" for index in range(len(raw_row))],
-                    raw_row,
-                )
-                issue = self._issue(
-                    "header_not_detected",
-                    "No recognizable allocation headers were found for this sheet.",
-                )
-                issues = [issue]
-                if self._has_truncated_value(raw_row):
-                    issues.append(self._truncated_value_issue())
-                rows.append(
-                    self._make_row(
-                        content_sha256,
-                        sheet_name,
-                        row_number,
-                        "unmapped",
-                        raw_values,
-                        {
-                            "department_id": department_id,
-                            "academic_term_id": academic_term_id,
-                        },
-                        tuple(issues),
-                    )
-                )
-            return rows, warnings
+        field_by_column: dict[int, str] = {}
+        header_names: list[str] = []
+        current_program: str | None = None
+        current_semester: int | None = None
+        current_section: str | None = None
+        index = 0
 
-        header_index, header_width, field_by_column = header
-        header_rows = values[header_index : header_index + header_width]
-        header_names = self._unique_header_names(
-            [
-                " ".join(
-                    text
-                    for text in (
-                        self._text(row[column_index])
-                        if column_index < len(row)
-                        else None
-                        for row in header_rows
+        while index < len(values):
+            raw_row = values[index]
+            header = self._find_header(values[index : min(index + 2, len(values))])
+            if header is not None and header[0] == 0:
+                _, header_width, detected_fields = header
+                # Some repeated university tables omit the credit heading but
+                # keep credit values in the same column. Preserve that mapping
+                # only when the new header does not define a credit column.
+                if "credit" not in detected_fields.values():
+                    previous_credit = next(
+                        ((column, field) for column, field in field_by_column.items() if field == "credit"),
+                        None,
                     )
-                    if text
+                    if previous_credit is not None:
+                        detected_fields = {**detected_fields, previous_credit[0]: "credit"}
+                field_by_column = detected_fields
+                header_rows = values[index : index + header_width]
+                width = max((len(row) for row in header_rows), default=0)
+                header_names = self._unique_header_names(
+                    [
+                        " ".join(
+                            text
+                            for text in (
+                                self._text(row[column_index])
+                                if column_index < len(row)
+                                else None
+                                for row in header_rows
+                            )
+                            if text
+                        )
+                        for column_index in range(width)
+                    ]
                 )
-                for column_index in range(
-                    max((len(row) for row in header_rows), default=0)
-                )
-            ]
-        )
-        for row_number, raw_row in enumerate(
-            values[header_index + header_width :],
-            start=header_index + header_width + 1,
-        ):
-            if not any(self._has_value(value) for value in raw_row):
+                index += header_width
                 continue
-            if self._header_score(raw_row) >= 3:
-                warnings.append(
-                    f"Repeated header row skipped on sheet '{sheet_name}' at row {row_number}."
+
+            if not any(self._has_value(value) for value in raw_row):
+                index += 1
+                continue
+
+            row_text = " ".join(dict.fromkeys(
+                text for value in raw_row if (text := self._text(value))
+            ))
+            program_candidate = None
+            for cell_value in (self._text(value) for value in raw_row):
+                if not cell_value:
+                    continue
+                match = re.search(
+                    r"\b(BS|B\.S\.|MS|M\.S\.)\s+(.+)",
+                    cell_value,
+                    re.IGNORECASE,
                 )
+                if match:
+                    candidate = re.split(
+                        r"\s+(?:Course\s+Offering|Course\s+Allocation|Fall|Spring|Summer|Semester)\b",
+                        match.group(2),
+                        maxsplit=1,
+                        flags=re.IGNORECASE,
+                    )[0].strip(" -:")
+                    if candidate:
+                        prefix = match.group(1).upper().replace(".", "")
+                        program_candidate = f"{prefix} {candidate}"
+                        break
+            if program_candidate:
+                current_program = program_candidate
+            semester_match = re.search(
+                r"\bsemester\s*(?:[-:]\s*)?(\d+)\b",
+                row_text,
+                re.IGNORECASE,
+            )
+            if semester_match:
+                current_semester = int(semester_match.group(1))
+
+            for cell_value in (self._text(value) for value in raw_row):
+                if not cell_value:
+                    continue
+
+                section_match = re.search(
+                    r"\bsection\s*[-:]?\s*([A-Za-z0-9-]+)",
+                    cell_value,
+                    re.IGNORECASE,
+                )
+                if section_match:
+                    current_section = section_match.group(1)
+                    break
+
+            
+
+            if not field_by_column:
+                index += 1
+                continue
+
+            source_values: dict[str, object] = {
+                field_name: raw_row[column_index]
+                for column_index, field_name in field_by_column.items()
+                if column_index < len(raw_row)
+            }
+            for field_name, context_value in (
+                ("program", current_program),
+                ("semester", current_semester),
+                ("section", current_section),
+            ):
+                if not self._has_value(source_values.get(field_name)):
+                    source_values[field_name] = context_value
+
+            course_code = self._text(source_values.get("course_code"))
+            course_name = self._text(source_values.get("course_name"))
+            if not course_code and not course_name:
+                index += 1
+                continue
+            marker = " ".join(value for value in (course_code, course_name) if value)
+            if re.match(
+                r"^(?:total\b|semester\b|course\s+allocation\b|university\b|department\b|bs\s+)",
+                marker,
+                re.IGNORECASE,
+            ):
+                index += 1
                 continue
 
             keys = [
-                header_names[index] if index < len(header_names) else f"column_{index + 1}"
-                for index in range(len(raw_row))
+                header_names[column_index]
+                if column_index < len(header_names)
+                else f"column_{column_index + 1}"
+                for column_index in range(len(raw_row))
             ]
             raw_values = self._raw_mapping(keys, raw_row)
-            source_values: dict[str, object] = {}
-            for column_index, field_name in field_by_column.items():
-                if column_index < len(raw_row):
-                    source_values[field_name] = raw_row[column_index]
             parsed_rows, _ = self._normalize_row(
                 source_values,
                 raw_values,
                 content_sha256,
                 sheet_name,
-                row_number,
+                index + 1,
                 department_id,
                 academic_term_id,
             )
@@ -428,6 +539,33 @@ class AllocationWorkbookParser:
                     for parsed_row in parsed_rows
                 ]
             rows.extend(parsed_rows)
+            index += 1
+
+        if not field_by_column:
+            warnings.append(
+                f"Sheet '{sheet_name}' has no recognizable header; rows are preserved as raw preview data."
+            )
+            for row_number, raw_row in enumerate(values, start=1):
+                if not any(self._has_value(value) for value in raw_row):
+                    continue
+                raw_values = self._raw_mapping(
+                    [f"column_{i + 1}" for i in range(len(raw_row))], raw_row
+                )
+                issue = self._issue(
+                    "header_not_detected",
+                    "No recognizable allocation headers were found for this sheet.",
+                )
+                rows.append(
+                    self._make_row(
+                        content_sha256,
+                        sheet_name,
+                        row_number,
+                        "unmapped",
+                        raw_values,
+                        {"department_id": department_id, "academic_term_id": academic_term_id},
+                        (issue,),
+                    )
+                )
         return rows, warnings
 
     def _normalize_row(
@@ -617,11 +755,18 @@ class AllocationWorkbookParser:
     def _find_header(
         self, values: list[list[object]]
     ) -> tuple[int, int, dict[int, str]] | None:
-        best: tuple[int, int, dict[int, str]] | None = None
-        best_score = 0
+        # Earliest valid header wins. Only compare one- and two-row layouts
+        # beginning at that same row; do not prefer a later table elsewhere.
         for start in range(min(len(values), _HEADER_SEARCH_ROWS)):
+            best_at_start: tuple[int, int, dict[int, str]] | None = None
+            best_score = 0
             for width in (1, 2):
                 if start + width > len(values):
+                    continue
+                # A semester/program heading immediately above a header is
+                # context, not a second header row. Require at least two
+                # recognized header cells before combining two rows.
+                if width == 2 and self._header_score(values[start]) < 2:
                     continue
                 columns = max(len(row) for row in values[start : start + width])
                 fields: dict[int, str] = {}
@@ -639,11 +784,18 @@ class AllocationWorkbookParser:
                     match = self._match_header(combined)
                     if match and match not in fields.values():
                         fields[column_index] = match
-                score = len(fields)
-                if score > best_score:
-                    best = (start, width, fields)
-                    best_score = score
-        return best if best_score >= 3 else None
+                if len(fields) > best_score:
+                    best_at_start = (start, width, fields)
+                    best_score = len(fields)
+            if (
+                best_score >= 3
+                and best_at_start is not None
+                and {"course_code", "course_name"}.issubset(
+                    set(best_at_start[2].values())
+                )
+            ):
+                return best_at_start
+        return None
 
     def _header_score(self, row: list[object]) -> int:
         return len(
@@ -662,8 +814,13 @@ class AllocationWorkbookParser:
         for field_name, aliases in _HEADER_ALIASES.items():
             if any(
                 normalized == alias
-                or normalized.endswith(" " + alias)
-                or normalized.startswith(alias + " ")
+                or (
+                    alias != "course"
+                    and (
+                        normalized.endswith(" " + alias)
+                        or normalized.startswith(alias + " ")
+                    )
+                )
                 for alias in aliases
             ):
                 return field_name
@@ -687,6 +844,8 @@ class AllocationWorkbookParser:
     ) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
         if not value:
             return None, None, None
+        if value.strip().upper() in {"N-C", "NC", "NON-CREDIT", "NON CREDIT"}:
+            return Decimal("0"), None, None
         split_match = _CREDIT_SPLIT_PATTERN.match(value)
         if split_match:
             total, theory, lab = (Decimal(part) for part in split_match.groups())

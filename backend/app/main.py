@@ -1,4 +1,7 @@
 """FastAPI application factory and ASGI entry point."""
+from app.api.routes.clash_resolution import (
+    router as clash_resolution_router,
+)
 
 import logging
 from collections.abc import AsyncIterator
@@ -14,6 +17,7 @@ from app.api.routes.clash_detection import (
 )
 from app.api.routes.generation import router as generation_router
 from app.api.routes.health import router as health_router
+from app.api.routes.history import router as history_router
 from app.core.config import Settings, get_settings
 from app.core.exceptions import (
     DatabaseConnectionError,
@@ -34,6 +38,10 @@ from app.services.allocation_import.service import AllocationImportService
 from app.services.clash_detection.session import (
     ClashDetectionSessionService,
 )
+from app.services.clash_resolution.service import (
+    ClashResolutionService,
+)
+from app.services.history import TimetableHistoryService
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +83,10 @@ def create_app(
     application.state.clash_detection_service = (
     ClashDetectionSessionService(db_manager)
 )
+    application.state.clash_resolution_service = (
+    ClashResolutionService(db_manager)
+)
+    application.state.timetable_history_service = TimetableHistoryService(db_manager)
     application.state.allocation_import_service = AllocationImportService(
         db_manager,
         app_settings.allocation_upload_storage_directory,
@@ -114,6 +126,14 @@ def create_app(
     clash_detection_router,
     prefix=app_settings.api_v1_prefix.rstrip("/"),
 )
+    application.include_router(
+    clash_resolution_router,
+    prefix=app_settings.api_v1_prefix.rstrip("/"),
+)
+    application.include_router(
+        history_router,
+        prefix=app_settings.api_v1_prefix.rstrip("/"),
+    )
     application.include_router(
         allocation_imports_router,
         prefix=app_settings.api_v1_prefix.rstrip("/"),

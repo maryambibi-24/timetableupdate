@@ -1,8 +1,9 @@
 
 """Create clash-detection sessions and persist detected conflicts."""
-from app.models.base import system_actor, utc_now
+
 from beanie import PydanticObjectId
 
+from app.models.base import system_actor, utc_now
 from app.core.exceptions import GenerationServiceError
 from app.database.connection import DatabaseManager
 from app.models.resolution import (
@@ -25,6 +26,48 @@ class ClashDetectionSessionService:
         self.database_manager = database_manager
         self.loader = ClashDetectionLoader(database_manager)
         self.detector = ClashDetector()
+
+    async def get_report(self, session_id):
+        """Return the session participants and structured conflict report."""
+
+        session = await ResolutionSession.get(session_id)
+        if session is None:
+            raise ValueError("Clash detection session not found.")
+
+        participant_collection = (
+            ResolutionSessionTimetable.get_pymongo_collection()
+        )
+        participant_rows = await participant_collection.find(
+            {"session_id": session_id}
+        ).to_list(length=None)
+        participants = [
+            ResolutionSessionTimetable.model_validate(row)
+            for row in participant_rows
+        ]
+
+        conflict_collection = ResolutionConflict.get_pymongo_collection()
+        conflict_rows = await conflict_collection.find(
+            {"session_id": session_id}
+        ).to_list(length=None)
+        conflicts = [
+            ResolutionConflict.model_validate(row)
+            for row in conflict_rows
+        ]
+
+        entry_collection = ResolutionConflictEntry.get_pymongo_collection()
+        entry_rows = await entry_collection.find(
+            {"session_id": session_id}
+        ).to_list(length=None)
+        conflict_entries = [
+            ResolutionConflictEntry.model_validate(row)
+            for row in entry_rows
+        ]
+
+        entries_by_conflict = {}
+        for link in conflict_entries:
+            entries_by_conflict.setdefault(link.conflict_id, []).append(link)
+
+        return session, participants, conflicts, entries_by_conflict
 
     async def create_session(
         self,
@@ -82,12 +125,12 @@ class ClashDetectionSessionService:
 
         clashes = self.detector.detect(all_entries)
 
-       
         try:
             async with self.database_manager.client.start_session() as db_session:
                 async with await db_session.start_transaction():
 
                     detection_session = ResolutionSession.model_construct(
+                        id=PydanticObjectId(),
                         name=name,
                         status=ResolutionSessionStatus.OPEN,
                         created_at=utc_now(),
@@ -99,6 +142,7 @@ class ClashDetectionSessionService:
 
                     for timetable, version, _ in loaded_versions:
                         participant = ResolutionSessionTimetable(
+                            id=PydanticObjectId(),
                             session_id=detection_session.id,
                             timetable_id=timetable.id,
                             baseline_version_id=version.id,
@@ -107,10 +151,12 @@ class ClashDetectionSessionService:
                             inclusion_reason="Included in clash detection.",
                             modifiable=False,
                         )
+
                         await participant.insert(session=db_session)
 
                     for clash in clashes:
                         conflict = ResolutionConflict(
+                            id=PydanticObjectId(),
                             session_id=detection_session.id,
                             conflict_key=clash.conflict_key,
                             conflict_type=clash.conflict_type,
@@ -128,12 +174,14 @@ class ClashDetectionSessionService:
 
                         for entry in clash.entries:
                             conflict_entry = ResolutionConflictEntry(
+                                id=PydanticObjectId(),
                                 conflict_id=conflict.id,
                                 session_id=detection_session.id,
                                 timetable_id=entry.timetable_id,
                                 version_id=entry.version_id,
                                 entry_id=entry.id,
                             )
+
                             await conflict_entry.insert(
                                 session=db_session
                             )

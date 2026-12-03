@@ -930,6 +930,10 @@ class AllocationConfirmationService:
 
         catalog: dict[type, dict[PydanticObjectId, dict[str, Any]]] = {}
         for model, model_ids in identifiers.items():
+            if not model_ids:
+                catalog[model] = {}
+                continue
+
             cursor = model.get_pymongo_collection().find(
                 {"_id": {"$in": list(model_ids)}},
                 session=session,

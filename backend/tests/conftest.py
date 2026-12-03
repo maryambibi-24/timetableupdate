@@ -32,6 +32,15 @@ from app.database.connection import DatabaseManager
 from app.models import DOCUMENT_MODELS
 from app.models.generation import GenerationAlternative, GenerationRun
 from app.models.imports import ConfirmedAllocationSnapshot
+from app.models.resolution import (
+    ResolutionConflict,
+    ResolutionConflictEntry,
+    ResolutionOption,
+    ResolutionOptionChange,
+    ResolutionOptionConflict,
+    ResolutionSession,
+    ResolutionSessionTimetable,
+)
 from app.models.timetable import (
     Timetable,
     TimetableAuditEvent,
@@ -58,6 +67,24 @@ _DISTRIBUTED_LOCK_RECORD_ID = ObjectId("000000000000000000000001")
 _STAGING_OWNER_FIELD = "_tto_staging_owner_token"
 _MISSING_ATTRIBUTE = object()
 _GENERATION_SERVICE_MODELS = (GenerationRun, GenerationAlternative)
+_CLASH_RESOLUTION_SERVICE_MODELS = (
+    ResolutionOption,
+    ResolutionOptionConflict,
+    ResolutionOptionChange,
+)
+_CLASH_DETECTION_SERVICE_MODELS = (
+    ResolutionSession,
+    ResolutionSessionTimetable,
+    ResolutionConflict,
+    ResolutionConflictEntry,
+)
+
+_CLASH_DETECTION_SERVICE_OPERATIONS = frozenset(
+    {"create_session"}
+)
+_CLASH_RESOLUTION_SERVICE_OPERATIONS = frozenset(
+    {"create_suggestions"}
+)
 _OFF_DAY_SERVICE_WRITE_MODELS = frozenset(
     {
         Timetable,
@@ -300,6 +327,9 @@ class MongoStaging:
     _get_document_impl: Callable[[str, ObjectId], dict[str, Any] | None] = field(
         repr=False
     )
+    _find_owned_documents_impl: (
+    Callable[[str, dict[str, Any]], list[dict[str, Any]]] | None
+) = field(default=None, repr=False)
     _insert_model_document_impl: (
         Callable[[type, dict[str, Any], str], Any] | None
     ) = field(default=None, repr=False)
@@ -307,6 +337,12 @@ class MongoStaging:
         Callable[[str, dict[str, Any]], Any] | None
     ) = field(default=None, repr=False)
     _run_off_day_service_impl: (
+        Callable[[str, dict[str, Any]], Any] | None
+    ) = field(default=None, repr=False)
+    _run_clash_detection_service_impl: (
+        Callable[[str, dict[str, Any]], Any] | None
+    ) = field(default=None, repr=False)
+    _run_clash_resolution_service_impl: (
         Callable[[str, dict[str, Any]], Any] | None
     ) = field(default=None, repr=False)
     _cleanup_generation_records_impl: Callable[[], None] | None = field(
@@ -347,6 +383,20 @@ class MongoStaging:
     ) -> dict[str, Any] | None:
         """Read one registered-model document by its exact ID."""
         return self._get_document_impl(collection_name, document_id)
+    def find_owned_documents(
+        self,
+        collection_name: str,
+        query: Mapping[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Read only documents owned by this staging fixture."""
+        if self._find_owned_documents_impl is None:
+            raise StagingTestConfigurationError(
+                "Ownership-filtered document reads are not available."
+            )
+        return self._find_owned_documents_impl(
+            collection_name,
+            dict(query or {}),
+        )
 
     def run_generation_alternative_service(
         self,
@@ -375,6 +425,38 @@ class MongoStaging:
                 "Off-day adjustment service access is not available."
             )
         return self._run_off_day_service_impl(operation, kwargs)
+      
+    def run_clash_detection_service(
+        self,
+        operation: str,
+        **kwargs: Any,
+    ) -> Any:
+        """Run an allowlisted clash-detection service operation."""
+        if operation not in _CLASH_DETECTION_SERVICE_OPERATIONS:
+            raise ValueError(
+                "The staging fixture does not allow this service operation."
+            )
+        if self._run_clash_detection_service_impl is None:
+            raise StagingTestConfigurationError(
+                "Clash detection service access is not available."
+            )
+        return self._run_clash_detection_service_impl(operation, kwargs)
+
+    def run_clash_resolution_service(
+        self,
+        operation: str,
+        **kwargs: Any,
+    ) -> Any:
+        """Run an allowlisted clash-resolution service with tracked writes."""
+        if operation not in _CLASH_RESOLUTION_SERVICE_OPERATIONS:
+            raise ValueError(
+                "The staging fixture does not allow this service operation."
+            )
+        if self._run_clash_resolution_service_impl is None:
+            raise StagingTestConfigurationError(
+                "Clash resolution service access is not available."
+            )
+        return self._run_clash_resolution_service_impl(operation, kwargs)
 
     def cleanup_generation_alternative_records(self) -> None:
         """Remove only service-created generation records owned by this fixture."""
@@ -1036,7 +1118,30 @@ def _create_staging_api(
                 f"Staging document read failed ({type(exc).__name__}); "
                 "driver details are suppressed."
             ) from None
+    def find_owned_documents(
+        collection_name: str,
+        query: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        if collection_name not in registered_collections:
+            raise ValueError("Only registered MVP model collections are supported.")
 
+        try:
+            collection = _StagingOwnedCollection(
+                database[collection_name],
+                collection_name,
+                owned_ids,
+                service_owned_ids,
+                fixture_owner_token,
+                allow_writes=False,
+            )
+            return loop.run_until_complete(
+                collection.find(query).to_list(length=None)
+            )
+        except Exception as exc:
+            raise StagingTestConfigurationError(
+                f"Ownership-filtered document read failed ({type(exc).__name__}); "
+                "driver details are suppressed."
+            ) from None
     async def cleanup() -> None:
         await _cleanup_owned_model_records(
             database,
@@ -1178,6 +1283,81 @@ def _create_staging_api(
                 await orchestrator.close()
 
         return loop.run_until_complete(invoke())
+    def run_clash_detection_service(
+        operation: str,
+        kwargs: dict[str, Any],
+    ) -> Any:
+        if database_manager is None or beanie_access is None:
+            raise StagingTestConfigurationError(
+                "Clash detection service access is not configured."
+            )
+
+        from app.services.clash_detection.session import (
+            ClashDetectionSessionService,
+        )
+
+        service = ClashDetectionSessionService(database_manager)
+
+        async def invoke() -> Any:
+            if operation != "create_session":
+                raise ValueError(
+                    "The staging fixture does not allow this operation."
+                )
+
+            with beanie_access.temporarily_allow(DOCUMENT_MODELS):
+                with _track_generation_service_writes(
+                    owned_ids,
+                    service_owned_ids,
+                    fixture_owner_token,
+                    models=DOCUMENT_MODELS,
+                    writable_models=frozenset(
+                        _CLASH_DETECTION_SERVICE_MODELS
+                    ),
+                    service_cleanup_models=frozenset(
+                        _CLASH_DETECTION_SERVICE_MODELS
+                    ),
+                ):
+                    return await service.create_session(**kwargs)
+
+        return loop.run_until_complete(invoke())
+
+    def run_clash_resolution_service(
+        operation: str,
+        kwargs: dict[str, Any],
+    ) -> Any:
+        if database_manager is None or beanie_access is None:
+            raise StagingTestConfigurationError(
+                "Clash resolution service access is not configured."
+            )
+
+        from app.services.clash_resolution.service import (
+            ClashResolutionService,
+        )
+
+        service = ClashResolutionService(database_manager)
+
+        async def invoke() -> Any:
+            if operation != "create_suggestions":
+                raise ValueError(
+                    "The staging fixture does not allow this operation."
+                )
+
+            with beanie_access.temporarily_allow(DOCUMENT_MODELS):
+                with _track_generation_service_writes(
+                    owned_ids,
+                    service_owned_ids,
+                    fixture_owner_token,
+                    models=DOCUMENT_MODELS,
+                    writable_models=frozenset(
+                        _CLASH_RESOLUTION_SERVICE_MODELS
+                    ),
+                    service_cleanup_models=frozenset(
+                        _CLASH_RESOLUTION_SERVICE_MODELS
+                    ),
+                ):
+                    return await service.create_suggestions(**kwargs)
+
+        return loop.run_until_complete(invoke())
 
     api = MongoStaging(
         database_name=database_name,
@@ -1185,8 +1365,11 @@ def _create_staging_api(
         _insert_document_impl=insert_document,
         _insert_model_document_impl=insert_model_document,
         _get_document_impl=get_document,
+        _find_owned_documents_impl=find_owned_documents,
         _run_generation_service_impl=run_generation_service,
         _run_off_day_service_impl=run_off_day_service,
+        _run_clash_detection_service_impl=run_clash_detection_service,
+        _run_clash_resolution_service_impl=run_clash_resolution_service,
         _cleanup_generation_records_impl=cleanup_generation_records,
         _cleanup_owned_documents_impl=cleanup_all_owned_documents,
     )

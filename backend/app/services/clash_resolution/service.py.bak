@@ -1,0 +1,292 @@
+
+"""Generate safe clash-resolution suggestions."""
+
+import logging
+
+from app.database.connection import DatabaseManager
+from app.models.resolution import (
+    ResolutionSession,
+    ResolutionSessionTimetable,
+    ResolutionConflict,
+    ResolutionConflictEntry,
+    ResolutionOption,
+    ResolutionOptionConflict,
+    ResolutionOptionChange,
+    ResolutionOptionStatus,
+    ChangeOperation,
+)
+from app.models.timetable import TimetableEntry
+from app.models.catalog import (
+    Department,
+    Program,
+    Section,
+    FacultyAvailability,
+    RoomAllocation,
+    SchedulingConstraint,
+)
+from app.models.base import Weekday
+from app.schemas.generation import GenerationScopeRequest
+from app.services.clash_detection.detector import ClashDetector
+from app.services.clash_detection.loader import ClashDetectionLoader
+from app.services.generation.loader import GenerationScopeLoader
+
+logger = logging.getLogger(__name__)
+
+
+class ClashResolutionService:
+    """Generate alternative slots for conflicting timetable entries."""
+
+    def __init__(self, database_manager: DatabaseManager) -> None:
+        self.database_manager = database_manager
+        self.loader = ClashDetectionLoader(database_manager)
+        self.detector = ClashDetector()
+        self.generation_loader = GenerationScopeLoader()
+
+    async def _load_session(
+        self,
+        session_id,
+    ) -> tuple[ResolutionSession, list[ResolutionSessionTimetable]]:
+        """Load a resolution session and its participating timetables."""
+
+        session = await ResolutionSession.get(session_id)
+
+        if session is None:
+            raise ValueError("Resolution session not found.")
+
+        participants = await ResolutionSessionTimetable.find(
+            ResolutionSessionTimetable.session_id == session_id
+        ).to_list()
+
+        if not participants:
+            raise ValueError(
+                "Resolution session has no participating timetables."
+            )
+
+        return session, participants
+
+    async def _load_participant_entries(
+        self,
+        participants: list[ResolutionSessionTimetable],
+    ) -> tuple[dict[str, list[TimetableEntry]], list[TimetableEntry]]:
+        """Load entries for all participating timetable versions."""
+
+        entries_by_timetable = {}
+        all_entries = []
+
+        for participant in participants:
+            _, _, entries = await self.loader.load_version(
+                participant.baseline_version_id
+            )
+
+            timetable_key = str(participant.timetable_id)
+            entries_by_timetable[timetable_key] = entries
+            all_entries.extend(entries)
+
+        return entries_by_timetable, all_entries
+
+    async def _load_selected_conflicts(
+        self,
+        session_id,
+        timetable_id,
+    ) -> list[tuple[ResolutionConflict, list[ResolutionConflictEntry]]]:
+        """Load conflicts involving the selected timetable."""
+
+        conflict_entries = await ResolutionConflictEntry.find(
+            ResolutionConflictEntry.session_id == session_id,
+            ResolutionConflictEntry.timetable_id == timetable_id,
+        ).to_list()
+
+        if not conflict_entries:
+            return []
+
+        entries_by_conflict = {}
+
+        for item in conflict_entries:
+            entries_by_conflict.setdefault(
+                item.conflict_id, []
+            ).append(item)
+
+        results = []
+
+        for conflict_id, linked_entries in entries_by_conflict.items():
+            conflict = await ResolutionConflict.get(conflict_id)
+
+            if conflict is not None:
+                results.append((conflict, linked_entries))
+
+        return results
+
+    @staticmethod
+    def _has_time_overlap(
+        start_a: int,
+        end_a: int,
+        start_b: int,
+        end_b: int,
+    ) -> bool:
+        """Return True when two time intervals overlap."""
+
+        return start_a < end_b and start_b < end_a
+
+    def _is_slot_available(
+        self,
+        moving_entry: TimetableEntry,
+        new_day: Weekday,
+        new_start: int,
+        new_end: int,
+        all_entries: list[TimetableEntry],
+    ) -> bool:
+        """Check whether a proposed slot creates resource clashes."""
+
+        for existing in all_entries:
+            if existing.id == moving_entry.id:
+                continue
+
+            if existing.day_of_week != new_day:
+                continue
+
+            if not self._has_time_overlap(
+                new_start,
+                new_end,
+                existing.start_minute,
+                existing.end_minute,
+            ):
+                continue
+
+            if existing.section_id == moving_entry.section_id:
+                return False
+
+            if set(existing.faculty_ids) & set(moving_entry.faculty_ids):
+                return False
+
+            if (
+                moving_entry.room_id is not None
+                and existing.room_id == moving_entry.room_id
+            ):
+                return False
+
+            if set(existing.other_resource_ids) & set(
+                moving_entry.other_resource_ids
+            ):
+                return False
+
+        return True
+
+    async def _load_scheduling_policies(
+        self,
+        participants: list[ResolutionSessionTimetable],
+        all_entries: list[TimetableEntry],
+    ) -> tuple[
+        list[FacultyAvailability],
+        list[RoomAllocation],
+        list[SchedulingConstraint],
+    ]:
+        """Load validated policies for every participating department scope."""
+
+        if not participants:
+            return [], [], []
+
+        if not all_entries:
+            raise ValueError(
+                "Participating timetables contain no entries."
+            )
+
+        participant_terms = {
+            str(participant.timetable_id): participant.academic_term_id
+            for participant in participants
+        }
+
+        # Resolve each section into its department, term, and semester.
+        scope_groups = {}
+
+        async with self.database_manager.client.start_session() as session:
+            async with await session.start_transaction():
+
+                for entry in all_entries:
+                    timetable_key = str(entry.timetable_id)
+                    participant_term_id = participant_terms.get(
+                        timetable_key
+                    )
+
+                    if participant_term_id is None:
+                        raise ValueError(
+                            "A timetable entry does not belong to a "
+                            "participating timetable."
+                        )
+
+                    section = await Section.get(
+                        entry.section_id,
+                        session=session,
+                    )
+
+                    if section is None:
+                        raise ValueError(
+                            "A timetable entry references a missing section."
+                        )
+
+                    if section.academic_term_id != participant_term_id:
+                        raise ValueError(
+                            "A timetable section belongs to a different "
+                            "academic term than its participating timetable."
+                        )
+
+                    program = await Program.get(
+                        section.program_id,
+                        session=session,
+                    )
+
+                    if program is None:
+                        raise ValueError(
+                            "A timetable section references a missing program."
+                        )
+
+                    department_id = program.department_id
+
+                    group_key = (
+                        department_id,
+                        section.academic_term_id,
+                        section.semester_number,
+                    )
+
+                    if group_key not in scope_groups:
+                        scope_groups[group_key] = set()
+
+                    scope_groups[group_key].add(section.id)
+
+                faculty_availability = {}
+                room_allocations = {}
+                scheduling_constraints = {}
+
+                # Load each department/term/semester scope using the
+                # existing generation loader and the same transaction.
+                for (
+                    department_id,
+                    academic_term_id,
+                    semester_number,
+                ), section_ids in scope_groups.items():
+
+                    request = GenerationScopeRequest(
+                        department_id=department_id,
+                        academic_term_id=academic_term_id,
+                        semester_number=semester_number,
+                        section_ids=sorted(section_ids, key=str),
+                    )
+
+                    snapshot = await self.generation_loader.load(
+                        request,
+                        session=session,
+                    )
+
+                    for item in snapshot.faculty_availability:
+                        faculty_availability[item.id] = item
+
+                    for item in snapshot.room_allocations:
+                        room_allocations[item.id] = item
+
+                    for item in snapshot.scheduling_constraints:
+                        scheduling_constraints[item.id] = item
+
+        return (
+            list(faculty_availability.values()),
+            list(room_allocations.values()),
+            list(scheduling_constraints.values()),
+        )
